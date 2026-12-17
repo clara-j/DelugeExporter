@@ -103,7 +103,8 @@ Every **`INTERVAL` seconds, 30 by default**. Set it to any whole number of secon
 3. read the libtorrent session counters (`core.get_session_status`);
 4. read the Blocklist plugin's status (`blocklist.get_status`), if the plugin is enabled;
 5. log out, so no session stays open between polls;
-6. write everything in one request, with one timestamp at millisecond precision.
+6. write everything in one request, with one timestamp at millisecond precision;
+7. with [peer logging](#peer-logging) enabled, write the connected peers to VictoriaLogs.
 
 The interval is measured from the start of one cycle to the start of the next, so a slow cycle
 does not push later polls back.
@@ -125,6 +126,8 @@ Everything is set by environment variable.
 | `INFLUXDB_ORG` | *(none)* | InfluxDB 2.x organization. Required with `INFLUXDB_TOKEN`. |
 | `INFLUXDB_BUCKET` | `INFLUXDB_DATABASE` | InfluxDB 2.x bucket. |
 | `YEAR_TAG` | `false` | `true` adds a `year` tag to every point; see below. |
+| `PEERS_LOG_URL` | *(none)* | VictoriaLogs base URL, e.g. `http://victorialogs:9428`. Turns on [peer logging](#peer-logging). Must start with `http://` or `https://`. |
+| `PEERS_LOG_APP` | `deluge-exporter` | Value of the `app` stream field on peer records, to tell several exporters apart. |
 | `LOG_LEVEL` | `INFO` | `DEBUG` adds one line per cycle. |
 
 Booleans accept `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off`. Any other value, or a missing
@@ -312,6 +315,66 @@ from(bucket: "deluge")
   |> filter(fn: (r) => r._value == 0)
 ```
 
+## Peer logging
+
+Optional, and off unless `PEERS_LOG_URL` is set. Each cycle then also asks Deluge for every
+torrent's connected peers, and writes one record per (torrent, peer) to
+[VictoriaLogs](https://docs.victoriametrics.com/victorialogs/). That gives a history of which
+addresses Deluge exchanged data with, which Deluge itself does not keep, for example to compare
+with a firewall log.
+
+**Privacy:** peer IP addresses are personal data in some jurisdictions. That is why this is
+opt-in. Keep the records only as long as you need them (VictoriaLogs `-retentionPeriod`).
+
+Peers go to VictoriaLogs only. They are never written to InfluxDB or VictoriaMetrics, where every
+peer address would be a new series.
+
+### Record format
+
+One JSON line per peer, all records of a cycle sharing the cycle's timestamp:
+
+| Field | Description |
+|---|---|
+| `_time` | Cycle time, RFC 3339 UTC, millisecond precision. Same as the metrics' timestamp. |
+| `_msg` | Short summary, e.g. `peer 203.0.113.5:51413 qBittorrent/5.1.4 up=670380 down=0`. |
+| `app` | `PEERS_LOG_APP`. The only stream field. |
+| `peer_ip` | Peer address. IPv6 without brackets, e.g. `2001:db8::1`. |
+| `peer_port` | Peer port, integer. |
+| `client` | Peer's client name and version, as Deluge reports it. `""` if unknown. |
+| `country` | Two-letter country code, if Deluge has GeoIP. `""` otherwise. |
+| `up_speed`, `down_speed` | Payload bytes per second to and from that peer: `up_speed` is what Deluge uploads to it. |
+| `progress` | The peer's progress on the torrent, 0 to 1. |
+| `seed` | `1` if the peer is a seed, else `0`. |
+| `torrent_hash`, `torrent_name`, `label` | The torrent: the same values as the `hex`, `name` and `label` tags on `torrent`. |
+
+Only `app` is a stream field. Peer addresses, ports and hashes are ordinary fields, so the number
+of streams stays at one per exporter however many peers come and go.
+
+### Volume and limits
+
+Records per day are about connected peers × 86400 / `INTERVAL`. At the default 30 seconds, 10
+peers make 28,800 records a day; 200 peers make 576,000.
+
+It is a sample, not a connection log:
+- a peer that connects and leaves between two polls is never seen;
+- Deluge leaves out peers that are still connecting, so the count is usually a little lower than
+  the `peers_connected` session counter.
+
+### Example queries
+
+LogsQL:
+
+```
+# Distinct peers in the last day
+{app="deluge-exporter"} _time:1d | stats count_uniq(peer_ip) peers
+
+# Top peers by upload, per torrent
+{app="deluge-exporter"} _time:1d | stats by (peer_ip, torrent_name) max(up_speed) max_up | sort by (max_up desc) | limit 20
+
+# When was this address connected?
+{app="deluge-exporter"} peer_ip:="203.0.113.5" | fields _time, peer_port, client, torrent_name, up_speed, down_speed
+```
+
 ## Grafana dashboards
 
 Three versions of one sample dashboard, with the same panels in each store's query language:
@@ -349,6 +412,9 @@ seconds**: 90 seconds at the default `INTERVAL` of 30. A plain "is the process r
 not be enough here, because the exporter deliberately keeps running when Deluge or the
 database is unreachable, logging each failed cycle and retrying.
 
+A failing [peer log](#peer-logging) write does not affect health: the cycle still counts as
+successful once the metrics are written.
+
 How it works:
 
 - After each successful write, the exporter stamps a small heartbeat file in `/tmp`, and it removes
@@ -373,7 +439,9 @@ To change the timings, override them in Compose:
 ## Load and cardinality
 
 - **API load:** each cycle makes five Web UI requests (four without the Blocklist plugin). At the
-  default `INTERVAL` of 30 seconds, that is 10 requests a minute.
+  default `INTERVAL` of 30 seconds, that is 10 requests a minute. Peer logging adds no Web UI
+  request, but it makes the `web.update_ui` answer larger, by one entry per connected peer. It adds
+  one write to VictoriaLogs per cycle, skipped when no peer is connected.
 - **Series:** about 26 per torrent, 20 for `stats` and 4 for `blocklist`. 54 torrents come to about
   1,430. A torrent added or removed starts or ends its own series. With `YEAR_TAG=true`, all of
   them restart each January.
@@ -390,9 +458,14 @@ One line per event, written to stdout:
 - a `WARNING` once for each unknown torrent state;
 - a `WARNING` once when the session-counter call starts failing (torrent data is still written),
   and an `INFO` line when it works again;
-- an `INFO` line once when the Blocklist plugin turns out not to be enabled.
+- an `INFO` line once when the Blocklist plugin turns out not to be enabled;
+- with peer logging: a `WARNING` once when the VictoriaLogs write starts failing (metrics are still
+  written and the cycle counts as successful), an `INFO` line when it works again, a `WARNING` once
+  if Deluge returns peer data in an unexpected shape, and `peers=N` (records in the last cycle) on
+  the hourly summary.
 
-Passwords and tokens are never logged.
+Passwords and tokens are never logged. Peer addresses are never logged either; they go only to
+VictoriaLogs.
 
 ## Releases
 

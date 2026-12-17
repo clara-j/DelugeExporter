@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 REQUEST_TIMEOUT_SECONDS = 10
 SUMMARY_EVERY_SECONDS = 3600
@@ -76,6 +76,11 @@ UNKNOWN_STATE_CODE = -1
 # The public IP address: no value as a metric, and text that VictoriaMetrics cannot store.
 DROPPED_STATS = ("external_ip",)
 
+# Peer logging (PEERS_LOG_URL): web.update_ui key requested only when enabled, and
+# never passed to build_points. Every peer IP would otherwise be a new series.
+PEERS_PARAM = "peers"
+PEERS_LOG_QUERY = urllib.parse.urlencode({"_stream_fields": "app", "_time_field": "_time", "_msg_field": "_msg"})
+
 log = logging.getLogger("deluge-exporter")
 
 
@@ -105,6 +110,11 @@ class Config:
             raise ConfigError("INFLUXDB_ORG is required when INFLUXDB_TOKEN is set")
         self.interval = _env_int(env, "INTERVAL", 30)
         self.year_tag = _env_bool(env, "YEAR_TAG", False)
+        self.peers_log_url = env.get("PEERS_LOG_URL", "").strip().rstrip("/")
+        if self.peers_log_url and not self.peers_log_url.startswith(("http://", "https://")):
+            raise ConfigError("PEERS_LOG_URL must start with http:// or https://, got {0!r}".format(
+                self.peers_log_url))
+        self.peers_log_app = env.get("PEERS_LOG_APP", "").strip() or "deluge-exporter"
 
 
 def _required(env, name):
@@ -152,29 +162,38 @@ class DelugeClient:
     """Deluge Web UI JSON-RPC. Each fetch logs in, reads, and logs out, so no
     session is left open between polls."""
 
-    def __init__(self, url, password, verify_ssl=True):
+    def __init__(self, url, password, verify_ssl=True, peers=False):
         self.url = url
         self.password = password
+        self.peers = peers              # also request each torrent's connected peers
         self.context = None if verify_ssl else ssl._create_unverified_context()
         self.blocklist_enabled = True   # set False once Deluge says the plugin is not loaded
         self.optional_failing = set()   # optional calls currently failing, to log each once
 
     def fetch(self):
         """Return {"ui": web.update_ui result, "session": {...} or None,
-        "blocklist": {...} or None}. Torrents and stats are required; the
-        session counters and the Blocklist plugin are best effort."""
+        "blocklist": {...} or None}, plus "peers": {hash: peers value} when
+        peers are requested; they are taken out of the torrents so they never
+        become fields. Torrents and stats are required; the session counters
+        and the Blocklist plugin are best effort."""
         opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
             urllib.request.HTTPSHandler(context=self.context))
         if self._rpc(opener, "auth.login", [self.password], 1) is not True:
             raise DelugeError("auth.login rejected the password")
         try:
-            ui = self._rpc(opener, "web.update_ui", [TORRENT_PARAMS, {}], 2)
+            keys = TORRENT_PARAMS + [PEERS_PARAM] if self.peers else TORRENT_PARAMS
+            ui = self._rpc(opener, "web.update_ui", [keys, {}], 2)
             session = self._optional(opener, "core.get_session_status", [list(SESSION_KEYS)])
             blocklist = None
             if self.blocklist_enabled:
                 blocklist = self._optional(opener, "blocklist.get_status", [])
-            return {"ui": ui, "session": session, "blocklist": blocklist}
+            data = {"ui": ui, "session": session, "blocklist": blocklist}
+            if self.peers:
+                data["peers"] = {h: params.pop(PEERS_PARAM, None)
+                                 for h, params in ((ui or {}).get("torrents") or {}).items()
+                                 if isinstance(params, dict)}
+            return data
         finally:
             try:
                 self._rpc(opener, "auth.delete_session", [], 3)
@@ -238,6 +257,87 @@ class InfluxWriter:
         except urllib.error.HTTPError as e:
             detail = e.read(300).decode("utf-8", "replace").strip()
             raise InfluxError("HTTP {0}: {1}".format(e.code, detail))
+
+
+class PeerLogWriter:
+    """One VictoriaLogs JSON line per (torrent, connected peer) per cycle, best
+    effort: a failure is logged once and never fails the cycle."""
+
+    def __init__(self, url, app):
+        self.url = "{0}/insert/jsonline?{1}".format(url, PEERS_LOG_QUERY)
+        self.app = app
+        self.failing = False            # to log a failure once and its recovery once
+        self.malformed_logged = False   # unexpected peers data from Deluge, logged once
+
+    def records(self, peers_by_hash, torrents, timestamp_ms):
+        """Records for every well-formed peer; a torrent whose peers are not a
+        list of dicts is skipped, as is a peer whose fields cannot be read."""
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(timestamp_ms // 1000))
+        stamp += ".{0:03d}Z".format(timestamp_ms % 1000)
+        out = []
+        for torrent_hash, peers in (peers_by_hash or {}).items():
+            if not isinstance(peers, list) or not all(isinstance(p, dict) for p in peers):
+                self._malformed()
+                continue
+            params = torrents.get(torrent_hash) or {}
+            for peer in peers:
+                try:
+                    out.append(self._record(peer, stamp, torrent_hash, params))
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    self._malformed()
+        return out
+
+    def _record(self, peer, stamp, torrent_hash, params):
+        address, _, port = peer["ip"].rpartition(":")
+        if not address:
+            raise ValueError("no port")
+        record = {
+            "_time": stamp,
+            "app": self.app,
+            "peer_ip": address.strip("[]"),
+            "peer_port": int(port),
+            "client": str(peer.get("client") or ""),
+            "country": str(peer.get("country") or "").strip(),
+            "up_speed": int(peer.get("up_speed") or 0),
+            "down_speed": int(peer.get("down_speed") or 0),
+            "progress": float(peer.get("progress") or 0.0),
+            "seed": 1 if peer.get("seed") else 0,   # Deluge sends libtorrent's flag bit: 0 or 1024
+            "torrent_hash": torrent_hash,
+            "torrent_name": params.get("name") or "",
+            "label": params.get("label") or "",
+        }
+        record["_msg"] = "peer {0} {1} up={2} down={3}".format(
+            peer["ip"], record["client"], record["up_speed"], record["down_speed"])
+        return record
+
+    def _malformed(self):
+        if not self.malformed_logged:
+            self.malformed_logged = True
+            log.warning("Deluge returned peers in an unexpected shape; those peers are skipped")
+
+    def write(self, records):
+        if not records:
+            return
+        body = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records).encode()
+        request = urllib.request.Request(self.url, data=body, method="POST",
+                                         headers={"Content-Type": "application/stream+json"})
+        try:
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS):
+                pass
+        except urllib.error.HTTPError as e:   # the body could echo a record, i.e. a peer IP
+            self._failed("HTTP {0}".format(e.code))
+            return
+        except Exception as e:  # unreachable, timeout: best effort
+            self._failed(one_line(e))
+            return
+        if self.failing:
+            self.failing = False
+            log.info("peer log write working again")
+
+    def _failed(self, reason):
+        if not self.failing:
+            self.failing = True
+            log.warning("peer log write failed, peer records are skipped until it recovers: %s", reason)
 
 
 # --- line protocol -----------------------------------------------------------
@@ -362,17 +462,25 @@ def one_line(error, limit=300):
 
 
 class Exporter:
-    def __init__(self, config, deluge, writer):
+    def __init__(self, config, deluge, writer, peer_writer=None):
         self.config = config
         self.deluge = deluge
         self.writer = writer
+        self.peer_writer = peer_writer
         self.state_code = StateCoder()
+        self.peers = 0   # peer records in the last successful cycle
 
     def run_cycle(self):
         timestamp_ms = int(time.time() * 1000)
-        points = build_points(self.deluge.fetch(), timestamp_ms, self.config.year_tag, self.state_code)
+        data = self.deluge.fetch()
+        points = build_points(data, timestamp_ms, self.config.year_tag, self.state_code)
         lines = [to_line(m, t, f, timestamp_ms) for m, t, f in points]
         self.writer.write([line for line in lines if line])
+        if self.peer_writer:  # only after the metrics write succeeded
+            torrents = (data.get("ui") or {}).get("torrents") or {}
+            records = self.peer_writer.records(data.get("peers"), torrents, timestamp_ms)
+            self.peer_writer.write(records)
+            self.peers = len(records)
         return sum(1 for p in points if p[0] == "torrent")
 
     def run(self, once=False):
@@ -401,7 +509,8 @@ class Exporter:
             if once:
                 return 0 if consecutive == 0 else 1
             if time.monotonic() >= summary_due:
-                log.info("summary: cycles=%d ok=%d failed=%d torrents=%d", cycles, ok, failed, torrents)
+                log.info("summary: cycles=%d ok=%d failed=%d torrents=%d%s", cycles, ok, failed, torrents,
+                         " peers={0}".format(self.peers) if self.peer_writer else "")
                 cycles = ok = failed = 0
                 summary_due = time.monotonic() + SUMMARY_EVERY_SECONDS
             time.sleep(max(0.0, self.config.interval - (time.monotonic() - started)))
@@ -465,15 +574,19 @@ def main(argv=None, env=None):
         pass
     target = ("bucket={0} org={1} (InfluxDB 2 API)".format(config.influxdb_bucket, config.influxdb_org)
               if config.influxdb_token else "db={0}".format(config.influxdb_database))
-    log.info("starting %s: deluge=%s influxdb=%s %s interval=%ds year_tag=%s",
-             __version__, config.deluge_url, config.influxdb_url, target, config.interval, config.year_tag)
+    log.info("starting %s: deluge=%s influxdb=%s %s interval=%ds year_tag=%s peers_log=%s",
+             __version__, config.deluge_url, config.influxdb_url, target, config.interval, config.year_tag,
+             config.peers_log_url or "off")
     if config.deluge_password == DEFAULT_PASSWORD:
         log.warning("DELUGE_PASSWORD is Deluge's default; anyone who can reach the Web UI can log in with it")
+    peer_writer = PeerLogWriter(config.peers_log_url, config.peers_log_app) if config.peers_log_url else None
     exporter = Exporter(config,
-                        DelugeClient(config.deluge_url, config.deluge_password, config.deluge_verify_ssl),
+                        DelugeClient(config.deluge_url, config.deluge_password, config.deluge_verify_ssl,
+                                     peers=bool(peer_writer)),
                         InfluxWriter(config.influxdb_url, config.influxdb_database,
                                      config.influxdb_username, config.influxdb_password,
-                                     config.influxdb_token, config.influxdb_org, config.influxdb_bucket))
+                                     config.influxdb_token, config.influxdb_org, config.influxdb_bucket),
+                        peer_writer)
     return exporter.run(once=args.once)
 
 

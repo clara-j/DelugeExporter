@@ -67,6 +67,39 @@ def result(torrents=None, stats=None, session=SESSION, blocklist=BLOCKLIST):
     return {"ui": ui(torrents, stats), "session": session, "blocklist": blocklist}
 
 
+def peer(ip, **overrides):
+    """A peer shaped like Deluge's Torrent.get_peers output."""
+    p = {"client": "qBittorrent/5.1.4", "country": "NL", "down_speed": 0, "ip": ip,
+         "progress": 0.998, "seed": 0, "up_speed": 670380}
+    p.update(overrides)
+    return p
+
+
+# 1.1.0 output for result() at TS with YEAR_TAG: peer logging off must not change it.
+GOLDEN_LINES = [
+    "torrent,hex=aa11,label=linux,name=Some\\ Linux\\ ISO,tracker_host=example.org,year=2026 "
+    "active_time=730000i,completed_time=1785740000i,distributed_copies=3.25,download_payload_rate=0i,eta=0i,"
+    "last_seen_complete=1791490000i,message_ok=1i,num_peers=1i,num_seeds=0i,private=1i,progress=100.0,"
+    "ratio=1.5,seeding_time=720000i,state=\"Seeding\",state_code=4i,time_added=1785735602i,"
+    "time_since_upload=120i,total_done=734003200i,total_peers=40i,total_remaining=0i,total_seeds=12i,"
+    "total_size=734003200i,total_uploaded=1101004800i,total_wanted=734003200i,tracker_ok=1i,"
+    "upload_payload_rate=2048i 1791500000123",
+    "stats,year=2026 dht_nodes=260i,disk_queued_write_bytes=0i,download_protocol_rate=120.0,"
+    "download_rate=0.0,free_space=5000000000000i,has_incoming_connections=1i,max_download=-1.0,"
+    "max_num_connections=200i,max_upload=-1.0,num_connections=41i,peers_banned=25i,"
+    "peers_banned_for_hash_failure=5i,peers_connected=2i,peers_half_open=17i,recv_bytes=91921079362i,"
+    "recv_failed_bytes=2621440i,sent_bytes=15428668130i,torrents_count=1i,upload_protocol_rate=300.0,"
+    "upload_rate=2100.5 1791500000123",
+    "blocklist,year=2026 file_date=1790083456i,num_blocked=2938i,num_whited=0i,up_to_date=0i 1791500000123",
+]
+GOLDEN_UPDATE_UI = (
+    '{"id": 2, "method": "web.update_ui", "params": [["name", "state", "progress", "num_seeds", '
+    '"total_seeds", "num_peers", "total_peers", "download_payload_rate", "upload_payload_rate", "ratio", '
+    '"tracker_host", "total_done", "total_uploaded", "label", "seeding_time", "active_time", '
+    '"distributed_copies", "total_size", "total_wanted", "total_remaining", "time_added", "completed_time", '
+    '"time_since_upload", "last_seen_complete", "eta", "private", "tracker_status", "message"], {}]}')
+
+
 def fields_of(line):
     _, fields, _ = line.rsplit(" ", 2)
     out = {}
@@ -172,6 +205,12 @@ class PointTests(unittest.TestCase):
         self.assertEqual(len(logs.output), 1)
 
 
+class GoldenTests(unittest.TestCase):
+    def test_line_protocol_identical_to_1_1_0(self):
+        points = de.build_points(result(), TS, True, de.StateCoder())
+        self.assertEqual([de.to_line(m, t, f, TS) for m, t, f in points], GOLDEN_LINES)
+
+
 class FakeDeluge:
     def __init__(self, answer):
         self.answer = answer
@@ -228,6 +267,17 @@ class ConfigTests(unittest.TestCase):
         for env in ({"DELUGE_URL": ""}, {"INFLUXDB_URL": ""}, {"YEAR_TAG": "maybe"}, {"INTERVAL": "0"}):
             with self.assertRaises(de.ConfigError):
                 config(**env)
+
+    def test_peers_log(self):
+        c = config()
+        self.assertEqual((c.peers_log_url, c.peers_log_app), ("", "deluge-exporter"))
+        c = config(PEERS_LOG_URL=" http://vl:9428/ ", PEERS_LOG_APP="seedbox")
+        self.assertEqual((c.peers_log_url, c.peers_log_app), ("http://vl:9428", "seedbox"))
+        for bad in ("vl:9428", "ftp://vl"):
+            with self.assertRaises(de.ConfigError):
+                config(PEERS_LOG_URL=bad)
+        self.assertEqual(de.main(["--once"], env={"DELUGE_URL": "http://d", "INFLUXDB_URL": "http://i",
+                                                  "PEERS_LOG_URL": "vl:9428"}), 2)
 
     def test_main_exits_2_on_bad_config(self):
         self.assertEqual(de.main(["--once"], env={}), 2)
@@ -300,8 +350,10 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
     """A Deluge Web UI: auth.login sets a session cookie that the other methods require."""
     password = "secret"
     calls = []
+    bodies = []             # raw RPC request bodies, in order
     blocklist = True        # False: answer like Deluge without the plugin
     session_error = False   # True: core.get_session_status fails
+    logs_status = 204       # status answered to /insert/jsonline
 
     def log_message(self, *args):
         pass
@@ -311,6 +363,10 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith(("/write", "/api/v2/write")):
             StubHandler.calls.append(("write", self.path, body, self.headers.get("Authorization")))
             return self._send(204, "")
+        if self.path.startswith("/insert/jsonline"):
+            StubHandler.calls.append(("jsonline", self.path, body))
+            return self._send(StubHandler.logs_status, "")
+        StubHandler.bodies.append(body)
         rpc = json.loads(body)
         cookie = self.headers.get("Cookie", "")
         StubHandler.calls.append((rpc["method"], cookie))
@@ -324,6 +380,9 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
             answer = {"id": rpc["id"], "result": None, "error": {"message": "Not authenticated", "code": 1}}
         elif rpc["method"] == "web.update_ui":
             answer = {"id": rpc["id"], "result": ui(), "error": None}
+            if "peers" in rpc["params"][0]:
+                for params in answer["result"]["torrents"].values():
+                    params["peers"] = [peer("203.0.113.5:51413")]
         elif rpc["method"] == "core.get_session_status":
             answer = ({"id": rpc["id"], "result": None, "error": {"message": "boom", "code": 2}}
                       if StubHandler.session_error else
@@ -358,8 +417,10 @@ class ClientTests(unittest.TestCase):
 
     def setUp(self):
         StubHandler.calls.clear()
+        StubHandler.bodies.clear()
         StubHandler.blocklist = True
         StubHandler.session_error = False
+        StubHandler.logs_status = 204
 
     def methods(self):
         return [c[0] for c in StubHandler.calls]
@@ -372,6 +433,18 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.methods(), ["auth.login", "web.update_ui", "core.get_session_status",
                                           "blocklist.get_status", "auth.delete_session"])
         self.assertTrue(all("_session_id=abc123" in c[1] for c in StubHandler.calls[1:]))
+
+    def test_peers_off_request_identical_to_1_1_0(self):
+        data = de.DelugeClient(self.url + "/json", "secret").fetch()
+        self.assertEqual(StubHandler.bodies[1], GOLDEN_UPDATE_UI)
+        self.assertNotIn("peers", data)
+
+    def test_peers_on_requested_and_taken_out_of_torrents(self):
+        data = de.DelugeClient(self.url + "/json", "secret", peers=True).fetch()
+        self.assertEqual(json.loads(StubHandler.bodies[1])["params"][0], de.TORRENT_PARAMS + ["peers"])
+        self.assertNotIn("peers", data["ui"]["torrents"]["aa11"])
+        self.assertEqual(data["peers"]["aa11"][0]["ip"], "203.0.113.5:51413")
+        self.assertNotIn("peers", de.TORRENT_PARAMS)
 
     def test_blocklist_plugin_disabled_is_asked_once(self):
         StubHandler.blocklist = False
@@ -416,6 +489,158 @@ class ClientTests(unittest.TestCase):
         de.InfluxWriter(self.url, "deluge", token="t0k", org="home", bucket="torrents").write(["m v=1i 1"])
         self.assertEqual(StubHandler.calls[0], ("write", "/api/v2/write?org=home&bucket=torrents&precision=ms",
                                                 "m v=1i 1", "Token t0k"))
+
+
+class PeerLogTests(unittest.TestCase):
+    """PEERS_LOG_URL: records, the VictoriaLogs write and its failure handling."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.HTTPServer(("127.0.0.1", 0), StubHandler)
+        cls.url = "http://127.0.0.1:{0}".format(cls.server.server_port)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        StubHandler.calls.clear()
+        StubHandler.bodies.clear()
+        StubHandler.blocklist = True
+        StubHandler.session_error = False
+        StubHandler.logs_status = 204
+        if os.path.exists(de.HEARTBEAT_FILE):
+            os.remove(de.HEARTBEAT_FILE)
+
+    def jsonline_calls(self):
+        return [c for c in StubHandler.calls if c[0] == "jsonline"]
+
+    def two_by_three(self):
+        torrents = {"aa11": torrent(), "bb22": torrent(name="Other ISO", label="")}
+        peers = {
+            "aa11": [peer("203.0.113.5:51413"), peer("203.0.113.6:6881", seed=1024, country="  "),
+                     peer("2001:db8::1:6881")],
+            "bb22": [peer("[2001:db8::2]:6882", client=""), peer("203.0.113.7:1", up_speed=0, down_speed=5),
+                     peer("203.0.113.8:2")],
+        }
+        answer = result(torrents=torrents)
+        answer["peers"] = peers
+        return answer
+
+    def test_six_records_with_fields_and_shared_time(self):
+        records = de.PeerLogWriter(self.url, "deluge-exporter").records(
+            self.two_by_three()["peers"], self.two_by_three()["ui"]["torrents"], TS)
+        self.assertEqual(len(records), 6)
+        self.assertEqual({r["_time"] for r in records}, {"2026-10-08T22:53:20.123Z"})
+        first = records[0]
+        self.assertEqual(first, {
+            "_time": "2026-10-08T22:53:20.123Z", "app": "deluge-exporter",
+            "peer_ip": "203.0.113.5", "peer_port": 51413, "client": "qBittorrent/5.1.4", "country": "NL",
+            "up_speed": 670380, "down_speed": 0, "progress": 0.998, "seed": 0, "torrent_hash": "aa11",
+            "torrent_name": "Some Linux ISO", "label": "linux",
+            "_msg": "peer 203.0.113.5:51413 qBittorrent/5.1.4 up=670380 down=0"})
+        self.assertEqual((records[1]["seed"], records[1]["country"]), (1, ""))
+        self.assertEqual((records[2]["peer_ip"], records[2]["peer_port"]), ("2001:db8::1", 6881))
+        self.assertEqual((records[3]["peer_ip"], records[3]["peer_port"]), ("2001:db8::2", 6882))
+        self.assertEqual((records[3]["torrent_name"], records[3]["label"], records[3]["client"]),
+                         ("Other ISO", "", ""))
+
+    def run_once(self, answer, peer_writer, writer=None):
+        writer = writer or FakeWriter()
+        exporter = de.Exporter(config(PEERS_LOG_URL=self.url), FakeDeluge(answer), writer, peer_writer)
+        return exporter.run(once=True), writer, exporter
+
+    def test_write_is_one_request_with_app_as_only_stream_field(self):
+        code, writer, exporter = self.run_once(self.two_by_three(), de.PeerLogWriter(self.url, "deluge-exporter"))
+        self.assertEqual(code, 0)
+        calls = self.jsonline_calls()
+        self.assertEqual(len(calls), 1)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(calls[0][1]).query)
+        self.assertEqual(query, {"_stream_fields": ["app"], "_time_field": ["_time"], "_msg_field": ["_msg"]})
+        lines = calls[0][2].splitlines()
+        self.assertEqual(len(lines), 6)
+        self.assertTrue(all(json.loads(line)["app"] == "deluge-exporter" for line in lines))
+        self.assertEqual(exporter.peers, 6)
+        self.assertEqual(len(writer.lines), 4)  # 2 torrents, stats, blocklist
+
+    def test_no_peers_no_request(self):
+        answer = result()
+        answer["peers"] = {"aa11": []}
+        self.assertEqual(self.run_once(answer, de.PeerLogWriter(self.url, "x"))[0], 0)
+        self.assertEqual(self.jsonline_calls(), [])
+
+    def test_peers_never_in_line_protocol(self):
+        writer = FakeWriter()
+        peer_writer = de.PeerLogWriter(self.url, "deluge-exporter")
+        client = de.DelugeClient(self.url + "/json", "secret", peers=True)
+        exporter = de.Exporter(config(PEERS_LOG_URL=self.url), client, writer, peer_writer)
+        self.assertEqual(exporter.run(once=True), 0)
+        self.assertIn('"peers"', StubHandler.bodies[1])
+        self.assertEqual(len(self.jsonline_calls()), 1)
+        self.assertTrue(writer.lines)
+        for line in writer.lines:
+            self.assertNotIn("peers=", line.replace("num_peers=", "").replace("total_peers=", ""))
+            self.assertNotIn("203.0.113.5", line)
+
+    def test_failing_write_does_not_fail_cycle_and_logs_once_then_recovers(self):
+        refused = "http://127.0.0.1:{0}".format(_free_port())
+        for target, status in ((self.url, 500), (refused, 204)):
+            StubHandler.logs_status = status
+            peer_writer = de.PeerLogWriter(target, "deluge-exporter")
+            writer = FakeWriter()
+            with self.assertLogs("deluge-exporter", level="INFO") as logs:
+                for _ in range(3):
+                    if os.path.exists(de.HEARTBEAT_FILE):
+                        os.remove(de.HEARTBEAT_FILE)
+                    code = self.run_once(self.two_by_three(), peer_writer, writer)[0]
+                    self.assertEqual(code, 0)
+                    self.assertTrue(os.path.exists(de.HEARTBEAT_FILE))
+            self.assertEqual(len(writer.lines), 12)  # 3 cycles x 4 points: metrics all written
+            warnings = [o for o in logs.output if o.startswith("WARNING")]
+            self.assertEqual(len(warnings), 1, logs.output)
+            self.assertIn("peer log write failed", warnings[0])
+            self.assertNotIn("203.0.113", "\n".join(logs.output))
+        StubHandler.logs_status = 204
+        peer_writer.url = de.PeerLogWriter(self.url, "x").url
+        with self.assertLogs("deluge-exporter", level="INFO") as logs:
+            self.run_once(self.two_by_three(), peer_writer)
+            self.run_once(self.two_by_three(), peer_writer)
+        recovered = [o for o in logs.output if "peer log write working again" in o]
+        self.assertEqual(len(recovered), 1)
+
+    def test_metrics_write_failure_means_no_peer_write(self):
+        class FailingWriter(FakeWriter):
+            def write(self, lines):
+                raise de.InfluxError("HTTP 500: down")
+        with self.assertLogs("deluge-exporter", level="WARNING"):
+            code = self.run_once(self.two_by_three(), de.PeerLogWriter(self.url, "x"), FailingWriter())[0]
+        self.assertEqual(code, 1)
+        self.assertEqual(self.jsonline_calls(), [])
+
+    def test_malformed_peers_skipped_and_logged_once(self):
+        peer_writer = de.PeerLogWriter(self.url, "deluge-exporter")
+        with self.assertLogs("deluge-exporter", level="WARNING") as logs:
+            for bad in ({"ip": "x"}, "203.0.113.5:1", None, ["not a dict"], [{"client": "no ip"}],
+                        [peer("no-port")]):
+                answer = self.two_by_three()
+                answer["peers"]["aa11"] = bad
+                self.assertEqual(self.run_once(answer, peer_writer)[0], 0)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("unexpected shape", logs.output[0])
+        lines = self.jsonline_calls()[-1][2].splitlines()
+        self.assertEqual(len(lines), 3)   # bb22's peers still written
+
+    def test_summary_counts_peers(self):
+        exporter = self.run_once(self.two_by_three(), de.PeerLogWriter(self.url, "x"))[2]
+        self.assertEqual(exporter.peers, 6)
+
+
+def _free_port():
+    with contextlib.closing(__import__("socket").socket()) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 if __name__ == "__main__":
